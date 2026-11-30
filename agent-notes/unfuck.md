@@ -84,10 +84,21 @@ and the live box.
   checked in CI (test.yml), not locally.
 - Action versions verified 2026-11-29: checkout v7, setup-go v7, go-release-action v1.55 (supports
   `goversion: go.mod` and `ldflags`).
-- Release matrix now also builds darwin/arm64 and windows/arm64.
+- Q added mid-task: "also zizmore/general ci hardening?" Done in a second commit: actions SHA-pinned,
+  base images digest-pinned, `permissions: {}` + per-job grants, persist-credentials false, env
+  instead of template expansion, concurrency, timeouts, zizmor job (pedantic, clean),
+  dependabot.yml with 7-day cooldown.
+- PR #7 open, all checks green (build+test incl. docker build, zizmor, dependabot).
+- Deployed PR head to mongoose.world 2026-11-30 03:54 UTC: /home/mongoose/corsair (version
+  `pr7-unfuck`); rollback copy /home/mongoose/corsair.5703aa9. Verified live: health 200, sounds m4a
+  range 206, loopback and 169.254.169.254 targets 403, preflight echoes, tts host unchanged.
+
+## Surprises
+- Local master was behind origin by PRs #5/#6 (release matrix); rebased. The local-only commit
+  "Move root agent notes into agent-notes/" rides along in PR #7.
+- Uploaded files land root-owned and not executable; chown mongoose + chmod 755 before the swap.
 
 ## Next step
-PR, CI green, then deploy: build linux/amd64 with ldflags, copy to mongoose.world beside the old
-binary (keep the old one for rollback), restart corsair.service, check /health and a proxied
-https://mongoose.world/sounds/ request, and check that a request for http://127.0.0.1:9081/health
-through it gets 403.
+Not merged (Q did not order a merge). After merge, a `v*` tag runs the new release workflow, which
+has not run yet. Rollback: `cp -p /home/mongoose/corsair.5703aa9 /home/mongoose/corsair &&
+systemctl restart corsair`.
