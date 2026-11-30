@@ -18,20 +18,21 @@ import (
 	"time"
 )
 
-// resetProxyState rebuilds the proxy's global state through configure, so
-// tests exercise the same client, redirect policy and cache as production.
-func resetProxyState(t *testing.T) {
+// newTestServer builds a proxy the way main does, with the given allowlist and
+// header timeout. Test origins listen on loopback, so the private-address
+// block is off; TestPrivateTargetsAreRefusedByDefault covers it.
+func newTestServer(t *testing.T, domainList string, timeoutSeconds int) *server {
 	t.Helper()
-	configureForTest(t, "*", 5)
-}
-
-func configureForTest(t *testing.T, domainList string, timeoutSeconds int) {
-	t.Helper()
-	shoVersion = false
-	domains = domainList
-	timeout = timeoutSeconds
-	cacheSize = 100
-	configure()
+	s, err := newServer(config{
+		domains:              domainList,
+		timeout:              time.Duration(timeoutSeconds) * time.Second,
+		cacheSize:            100,
+		allowPrivateNetworks: true,
+	})
+	if err != nil {
+		t.Fatalf("newServer: %v", err)
+	}
+	return s
 }
 
 func proxiedURL(proxyURL, targetURL string) string {
@@ -50,7 +51,7 @@ func readResponseBody(t *testing.T, resp *http.Response) string {
 }
 
 func TestAuthenticatedGETsAreNotSharedThroughCache(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body := "feed for " + r.Header.Get("Authorization")
@@ -60,7 +61,7 @@ func TestAuthenticatedGETsAreNotSharedThroughCache(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	firstReq, err := http.NewRequest("GET", proxiedURL(proxy.URL, upstream.URL+"/feed.xml"), nil)
@@ -91,7 +92,7 @@ func TestAuthenticatedGETsAreNotSharedThroughCache(t *testing.T) {
 }
 
 func TestRangeResponseDoesNotPoisonFullURLCache(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") != "" {
@@ -111,7 +112,7 @@ func TestRangeResponseDoesNotPoisonFullURLCache(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	rangeReq, err := http.NewRequest("GET", proxiedURL(proxy.URL, upstream.URL+"/episode.mp3"), nil)
@@ -143,7 +144,7 @@ func TestRangeResponseDoesNotPoisonFullURLCache(t *testing.T) {
 }
 
 func TestCachedPodcastFeedPreservesResponseHeaders(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	var upstreamHits int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -157,7 +158,7 @@ func TestCachedPodcastFeedPreservesResponseHeaders(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	target := proxiedURL(proxy.URL, upstream.URL+"/feed.xml")
@@ -186,7 +187,7 @@ func TestCachedPodcastFeedPreservesResponseHeaders(t *testing.T) {
 }
 
 func TestConcurrentAudioRequestsStreamIndependently(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	const requestCount = 5
 	const audioBody = "ID3-audio-chunk-1-audio-chunk-2"
@@ -233,7 +234,7 @@ func TestConcurrentAudioRequestsStreamIndependently(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	var wg sync.WaitGroup
@@ -270,7 +271,7 @@ func TestConcurrentAudioRequestsStreamIndependently(t *testing.T) {
 }
 
 const (
-	wantAllowMethods  = "GET, HEAD, POST, OPTIONS"
+	wantAllowMethods  = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
 	wantAllowHeaders  = "Content-Type, Range, If-Range, If-None-Match, If-Modified-Since"
 	wantExposeHeaders = "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, Content-Type"
 )
@@ -291,7 +292,7 @@ func assertCorsPolicy(t *testing.T, h http.Header) {
 }
 
 func TestPreflightAllowsRangeWithoutContactingUpstream(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	var hits int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -299,7 +300,7 @@ func TestPreflightAllowsRangeWithoutContactingUpstream(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	req, err := http.NewRequest("OPTIONS", proxiedURL(proxy.URL, upstream.URL+"/buzz1.m4a"), nil)
@@ -319,14 +320,17 @@ func TestPreflightAllowsRangeWithoutContactingUpstream(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("preflight status = %d", resp.StatusCode)
 	}
-	assertCorsPolicy(t, resp.Header)
+	assertHeader(t, resp.Header, "Access-Control-Allow-Origin", "*")
+	assertHeader(t, resp.Header, "Access-Control-Allow-Methods", "GET")
+	assertHeader(t, resp.Header, "Access-Control-Allow-Headers", "range,if-range")
+	assertHeader(t, resp.Header, "Access-Control-Expose-Headers", wantExposeHeaders)
 	if got := atomic.LoadInt32(&hits); got != 0 {
 		t.Fatalf("upstream hits = %d, want 0", got)
 	}
 }
 
 func TestUpstreamCorsHeadersDoNotOverrideProxyPolicy(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "https://evil.example")
@@ -338,7 +342,7 @@ func TestUpstreamCorsHeadersDoNotOverrideProxyPolicy(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	resp, err := proxy.Client().Get(proxiedURL(proxy.URL, upstream.URL+"/x"))
@@ -394,9 +398,9 @@ func TestParseTargetURLRequiresAbsoluteHTTPURLWithHost(t *testing.T) {
 }
 
 func TestInvalidTargetIsRejectedWithoutUpstreamRequest(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	resp, err := proxy.Client().Get(proxy.URL + "/?url=" + url.QueryEscape("file:///etc/passwd"))
@@ -427,9 +431,9 @@ func redirectChain(total int) *httptest.Server {
 }
 
 func TestRedirectsAreCappedAtTen(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	tenHops := redirectChain(10)
@@ -455,7 +459,7 @@ func TestRedirectsAreCappedAtTen(t *testing.T) {
 }
 
 func TestRedirectToDisallowedDomainIsRejected(t *testing.T) {
-	configureForTest(t, "127.0.0.1", 5)
+	s := newTestServer(t, "127.0.0.1", 5)
 
 	var forbiddenHits int32
 	forbidden := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -473,7 +477,7 @@ func TestRedirectToDisallowedDomainIsRejected(t *testing.T) {
 	}))
 	defer allowed.Close()
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	resp, err := proxy.Client().Get(proxiedURL(proxy.URL, allowed.URL+"/start"))
@@ -490,7 +494,7 @@ func TestRedirectToDisallowedDomainIsRejected(t *testing.T) {
 }
 
 func TestQueryStringsAreRedactedFromErrorsAndLogs(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	var logs bytes.Buffer
 	log.SetOutput(&logs)
@@ -505,7 +509,7 @@ func TestQueryStringsAreRedactedFromErrorsAndLogs(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	resp, err := proxy.Client().Get(proxiedURL(proxy.URL, upstream.URL+"/broken?sig=topsecret"))
@@ -588,11 +592,11 @@ func doProxy(t *testing.T, proxy *httptest.Server, method, target string, header
 }
 
 func TestRangeRequestsPassThroughExactly(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	origin, seen := newSeekableOrigin(t, "audio/mp4", "")
 	defer origin.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 	target := origin.URL + "/buzz1.m4a"
 
@@ -667,13 +671,13 @@ func TestRangeRequestsPassThroughExactly(t *testing.T) {
 }
 
 func TestFullAndPartialResponsesDoNotPoisonEachOther(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	// Cacheable by every rule except the range: a full 200 may be cached, but
 	// it must never answer a later range request, and vice versa.
 	origin, seen := newSeekableOrigin(t, "application/octet-stream", "max-age=60")
 	defer origin.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 	target := origin.URL + "/blob.bin"
 
@@ -698,7 +702,7 @@ func TestFullAndPartialResponsesDoNotPoisonEachOther(t *testing.T) {
 }
 
 func TestClientDisconnectCancelsUpstreamRequest(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	upstreamCancelled := make(chan struct{})
 	testDone := make(chan struct{})
@@ -713,7 +717,7 @@ func TestClientDisconnectCancelsUpstreamRequest(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 	defer close(testDone) // runs before the servers' Close, which wait for handlers
 
@@ -743,7 +747,7 @@ func TestClientDisconnectCancelsUpstreamRequest(t *testing.T) {
 }
 
 func TestFlushingSourceReachesClientBeforeSourceCloses(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -760,7 +764,7 @@ func TestFlushingSourceReachesClientBeforeSourceCloses(t *testing.T) {
 		io.WriteString(w, "-rest")
 	}))
 	defer upstream.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 	defer releaseUpstream() // runs before the servers' Close, which wait for handlers
 
@@ -799,7 +803,7 @@ func TestFlushingSourceReachesClientBeforeSourceCloses(t *testing.T) {
 }
 
 func TestLiveStreamOutlivesResponseHeaderTimeout(t *testing.T) {
-	configureForTest(t, "*", 1) // one-second upstream timeout
+	s := newTestServer(t, "*", 1) // one-second upstream timeout
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "audio/mpeg")
@@ -811,7 +815,7 @@ func TestLiveStreamOutlivesResponseHeaderTimeout(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	resp, err := proxy.Client().Get(proxiedURL(proxy.URL, upstream.URL+"/radio.mp3"))
@@ -829,7 +833,7 @@ func TestLiveStreamOutlivesResponseHeaderTimeout(t *testing.T) {
 }
 
 func TestHopByHopHeadersAreNotForwarded(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	var upstreamHeaders http.Header
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -842,7 +846,7 @@ func TestHopByHopHeadersAreNotForwarded(t *testing.T) {
 		fmt.Fprint(w, "ok")
 	}))
 	defer upstream.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	resp, body := doProxy(t, proxy, "GET", upstream.URL+"/x", map[string]string{
@@ -875,7 +879,7 @@ func TestHopByHopHeadersAreNotForwarded(t *testing.T) {
 }
 
 func TestRequestContentLengthIsNotEchoedAsResponseLength(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ := io.ReadAll(r.Body)
@@ -884,7 +888,7 @@ func TestRequestContentLengthIsNotEchoedAsResponseLength(t *testing.T) {
 		w.(http.Flusher).Flush() // force a length-less (chunked) response
 	}))
 	defer upstream.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	resp, err := proxy.Client().Post(proxiedURL(proxy.URL, upstream.URL+"/echo"), "text/plain", strings.NewReader("hello"))
@@ -910,7 +914,7 @@ func TestUpstreamFailureAfterHeadersAbortsTheResponse(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resetProxyState(t)
+			s := newTestServer(t, "*", 5)
 
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/octet-stream")
@@ -922,7 +926,7 @@ func TestUpstreamFailureAfterHeadersAbortsTheResponse(t *testing.T) {
 				panic(http.ErrAbortHandler)
 			}))
 			defer upstream.Close()
-			proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+			proxy := httptest.NewServer(s)
 			defer proxy.Close()
 
 			resp, err := proxy.Client().Get(proxiedURL(proxy.URL, upstream.URL+"/file.bin"))
@@ -945,7 +949,7 @@ func TestUpstreamFailureAfterHeadersAbortsTheResponse(t *testing.T) {
 }
 
 func TestTruncatedCacheableBodyIsA502AndNotCached(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -956,23 +960,22 @@ func TestTruncatedCacheableBodyIsA502AndNotCached(t *testing.T) {
 		panic(http.ErrAbortHandler)
 	}))
 	defer upstream.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	resp, body := doProxy(t, proxy, "GET", upstream.URL+"/data.json", nil)
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status = %d body = %q, want 502", resp.StatusCode, body)
 	}
-	if entries, bytes := cache.stats(); entries != 0 || bytes != 0 {
+	if entries, bytes := s.cache.stats(); entries != 0 || bytes != 0 {
 		t.Fatalf("cache holds %d entries / %d bytes, want none", entries, bytes)
 	}
 }
 
 // setClock pins the proxy's clock for cache-freshness tests.
-func setClock(t *testing.T, at *time.Time) {
+func setClock(t *testing.T, s *server, at *time.Time) {
 	t.Helper()
-	nowFunc = func() time.Time { return *at }
-	t.Cleanup(func() { nowFunc = time.Now })
+	s.now = func() time.Time { return *at }
 }
 
 // countingOrigin serves body with the given headers and counts requests.
@@ -1000,26 +1003,26 @@ func fetchTwice(t *testing.T, proxy *httptest.Server, target, wantBody string) {
 }
 
 func TestResponsesWithoutFreshnessAreNotCached(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	origin, hits := countingOrigin("feed", map[string]string{"Content-Type": "application/rss+xml", "ETag": `"x"`})
 	defer origin.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	fetchTwice(t, proxy, origin.URL+"/feed.xml", "feed")
 	if got := atomic.LoadInt32(hits); got != 2 {
 		t.Fatalf("origin hits = %d, want 2 (no max-age/Expires means no caching)", got)
 	}
-	if entries, bytes := cache.stats(); entries != 0 || bytes != 0 {
+	if entries, bytes := s.cache.stats(); entries != 0 || bytes != 0 {
 		t.Fatalf("cache holds %d entries / %d bytes, want none", entries, bytes)
 	}
 }
 
 func TestCachedEntryExpiresAndRevalidatesWith304Merge(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 	clock := time.Date(2026, 9, 29, 12, 0, 0, 0, time.UTC)
-	setClock(t, &clock)
+	setClock(t, s, &clock)
 
 	var hits int32
 	var lastIfNoneMatch atomic.Value
@@ -1039,7 +1042,7 @@ func TestCachedEntryExpiresAndRevalidatesWith304Merge(t *testing.T) {
 		io.WriteString(w, `{"a":"b"}`)
 	}))
 	defer origin.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 	target := origin.URL + "/data.json"
 
@@ -1083,9 +1086,9 @@ func TestUncacheable304HeadersEvictTheEntry(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resetProxyState(t)
+			s := newTestServer(t, "*", 5)
 			clock := time.Date(2026, 9, 29, 12, 0, 0, 0, time.UTC)
-			setClock(t, &clock)
+			setClock(t, s, &clock)
 
 			var hits int32
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1104,14 +1107,14 @@ func TestUncacheable304HeadersEvictTheEntry(t *testing.T) {
 				io.WriteString(w, `{"a":"b"}`)
 			}))
 			defer origin.Close()
-			proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+			proxy := httptest.NewServer(s)
 			defer proxy.Close()
 			target := origin.URL + "/data.json"
 
 			doProxy(t, proxy, "GET", target, nil)
 			clock = clock.Add(61 * time.Second)
 			doProxy(t, proxy, "GET", target, nil) // revalidated by a 304
-			if entries, _ := cache.stats(); entries != 0 {
+			if entries, _ := s.cache.stats(); entries != 0 {
 				t.Fatalf("cache holds %d entries after an uncacheable 304, want none", entries)
 			}
 
@@ -1130,9 +1133,9 @@ func TestUncacheable304HeadersEvictTheEntry(t *testing.T) {
 }
 
 func Test304WithoutAgeRestartsFreshness(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 	clock := time.Date(2026, 9, 29, 12, 0, 0, 0, time.UTC)
-	setClock(t, &clock)
+	setClock(t, s, &clock)
 
 	var hits int32
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1149,7 +1152,7 @@ func Test304WithoutAgeRestartsFreshness(t *testing.T) {
 		io.WriteString(w, `{"a":"b"}`)
 	}))
 	defer origin.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 	target := origin.URL + "/data.json"
 
@@ -1171,9 +1174,9 @@ func Test304WithoutAgeRestartsFreshness(t *testing.T) {
 }
 
 func TestExpiresHeaderBoundsFreshness(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 	clock := time.Date(2026, 9, 29, 12, 0, 0, 0, time.UTC)
-	setClock(t, &clock)
+	setClock(t, s, &clock)
 
 	origin, hits := countingOrigin("expiring", map[string]string{
 		"Content-Type": "text/plain",
@@ -1181,7 +1184,7 @@ func TestExpiresHeaderBoundsFreshness(t *testing.T) {
 		"Expires":      clock.Add(30 * time.Second).Format(http.TimeFormat),
 	})
 	defer origin.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 	target := origin.URL + "/e.txt"
 
@@ -1197,19 +1200,19 @@ func TestExpiresHeaderBoundsFreshness(t *testing.T) {
 }
 
 func TestOversizedResponsesStreamWithoutCaching(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	big := strings.Repeat("x", maxCacheEntryBytes+1)
 	origin, hits := countingOrigin(big, map[string]string{"Content-Type": "application/octet-stream", "Cache-Control": "max-age=60"})
 	defer origin.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 
 	fetchTwice(t, proxy, origin.URL+"/big.bin", big)
 	if got := atomic.LoadInt32(hits); got != 2 {
 		t.Fatalf("origin hits = %d, want 2", got)
 	}
-	if entries, bytes := cache.stats(); entries != 0 || bytes != 0 {
+	if entries, bytes := s.cache.stats(); entries != 0 || bytes != 0 {
 		t.Fatalf("cache holds %d entries / %d bytes, want none", entries, bytes)
 	}
 }
@@ -1230,10 +1233,10 @@ func TestMediaAndManifestsBypassTheCache(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resetProxyState(t)
+			s := newTestServer(t, "*", 5)
 			origin, hits := countingOrigin("#EXTM3U", map[string]string{"Content-Type": tc.contentType, "Cache-Control": "max-age=60"})
 			defer origin.Close()
-			proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+			proxy := httptest.NewServer(s)
 			defer proxy.Close()
 
 			fetchTwice(t, proxy, origin.URL+tc.path, "#EXTM3U")
@@ -1245,11 +1248,11 @@ func TestMediaAndManifestsBypassTheCache(t *testing.T) {
 }
 
 func TestIfRangeRequestsBypassTheCache(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 
 	origin, hits := countingOrigin("document", map[string]string{"Content-Type": "text/plain", "Cache-Control": "max-age=60", "ETag": `"d1"`})
 	defer origin.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(proxyHandler))
+	proxy := httptest.NewServer(s)
 	defer proxy.Close()
 	target := origin.URL + "/doc.txt"
 
@@ -1306,11 +1309,11 @@ func TestResponseCacheByteAccounting(t *testing.T) {
 }
 
 func TestConfiguredCacheLimits(t *testing.T) {
-	resetProxyState(t)
+	s := newTestServer(t, "*", 5)
 	if maxCacheEntryBytes != 1<<20 || maxCacheBytes != 32<<20 {
 		t.Fatalf("limits = %d per entry / %d total, want 1 MiB / 32 MiB", maxCacheEntryBytes, maxCacheBytes)
 	}
-	if cache.maxEntries != 100 || cache.maxBytes != maxCacheBytes || cache.maxEntryBytes != maxCacheEntryBytes {
-		t.Fatalf("configured cache = %d entries / %d bytes / %d per entry", cache.maxEntries, cache.maxBytes, cache.maxEntryBytes)
+	if s.cache.maxEntries != 100 || s.cache.maxBytes != maxCacheBytes || s.cache.maxEntryBytes != maxCacheEntryBytes {
+		t.Fatalf("configured cache = %d entries / %d bytes / %d per entry", s.cache.maxEntries, s.cache.maxBytes, s.cache.maxEntryBytes)
 	}
 }

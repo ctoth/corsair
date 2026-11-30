@@ -1,31 +1,13 @@
-# Use the official Golang image to create a build artifact.
-# This is based on Debian and sets the GOPATH to /go.
-FROM golang:1.21 as builder
+FROM golang:1.26@sha256:6e59e17a20f13c102e49d82dffab66d41cffe6c266b225d82794328aea859ab5 AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY *.go ./
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o /corsair .
 
-# Copy the local package files to the container's workspace.
-WORKDIR /go/src/app
-COPY . .
-
-# Fetch dependencies.
-# Using go get.
-RUN go get -d -v ./...
-
-# Build the command inside the container.
-# (You may fetch or manage dependencies here,
-# either manually or with a tool like "godep".)
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o corsair .
-
-# Use a Docker multi-stage build to create a lean production image for Corsair.
-# https://docs.docker.com/develop/develop-images/multistage-build/
-FROM alpine:latest  
-
-RUN apk --no-cache add ca-certificates
-
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=builder /corsair /corsair
 ENV CORSAIR_INTERFACE=0.0.0.0
-WORKDIR /root/
-
-# Copy the binary from the builder stage.
-COPY --from=builder /go/src/app/corsair .
-
-# Run the binary program produced by `go install`.
-CMD ["./corsair"]
+EXPOSE 8080
+ENTRYPOINT ["/corsair"]

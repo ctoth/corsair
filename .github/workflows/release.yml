@@ -1,45 +1,43 @@
 name: Release
 
-permissions:
-    contents: write
-
-    
 on:
   push:
     tags:
-        - 'v*'
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
     name: Create release
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the GitHub release
     steps:
-    - name: Repository checkout
-      uses: actions/checkout@v3
-    - name: Create Release
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ github.ref }}
-        release_name: ${{ github.ref }}
-        draft: false
-        prerelease: false
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: gh release create "$TAG" --repo "$REPO" --title "$TAG" --generate-notes
+
   release-binaries:
     name: Publish binaries
     runs-on: ubuntu-latest
     needs: release
+    timeout-minutes: 15
+    permissions:
+      contents: write # upload binaries to the release
     strategy:
       fail-fast: false
       matrix:
-        goos:
-          - darwin
-          - linux
-          - windows
-        goarch:
-          - amd64
-          - arm
-          - arm64
+        goos: [darwin, linux, windows]
+        goarch: [amd64, arm, arm64]
         exclude:
           - goos: darwin
             goarch: arm
@@ -47,17 +45,20 @@ jobs:
           - goos: windows
             goarch: arm
     steps:
-    - name: Repository checkout
-      uses: actions/checkout@v3
-    - name: Publish binaries
-      uses: wangyoucao577/go-release-action@v1.40
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        pre_command: go install github.com/ahmetb/govvv@v0.2.0
-        build_command: govvv build
-        goos: ${{ matrix.goos }}
-        goarch: ${{ matrix.goarch }}
-        binary_name: corsair
-        extra_files: LICENSE README.md
-        md5sum: false
-        sha256sum: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record build date
+        run: echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+      - uses: wangyoucao577/go-release-action@279495102627de7960cbc33434ab01a12bae144b # v1.55
+        with:
+          github_token: ${{ github.token }}
+          goos: ${{ matrix.goos }}
+          goarch: ${{ matrix.goarch }}
+          goversion: go.mod
+          binary_name: corsair
+          build_flags: -trimpath
+          ldflags: -s -w -X main.Version=${{ github.ref_name }} -X main.GitCommit=${{ github.sha }} -X main.BuildDate=${{ env.BUILD_DATE }}
+          extra_files: LICENSE README.md
+          md5sum: false
+          sha256sum: true

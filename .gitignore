@@ -1,2 +1,4 @@
 .aider*
 *.exe
+/corsair
+pyghidra_mcp_projects/

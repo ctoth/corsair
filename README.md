@@ -2,7 +2,7 @@
 
 # Corsair
 
-Corsair is a high-performance HTTP proxy server written in Go that enables cross-origin requests by handling CORS headers. It acts as an intermediary between your frontend application and APIs that don't support CORS, allowing you to make requests to any domain while maintaining security and performance.
+Corsair is an HTTP proxy written in Go that adds CORS headers, so a browser page can fetch from APIs and media hosts that don't send them. It streams media, passes byte ranges through, and caches small responses.
 
 ## Features
 
@@ -12,7 +12,8 @@ Corsair is a high-performance HTTP proxy server written in Go that enables cross
 - **Streaming Support**: Streams bodies with per-chunk flushing, passes Range/If-Range requests and 206/416 responses through unchanged, and cancels the upstream fetch when the client disconnects
 - **Flexible Configuration**: Configurable via both environment variables and command-line flags
 - **Health Checks**: Built-in health check endpoint
-- **Domain Filtering**: Optional whitelist of allowed domains
+- **Domain Filtering**: Optional allowlist of target hosts
+- **Private Network Protection**: Refuses targets that resolve to loopback, private, link-local or other non-public addresses, including after redirects, so a public proxy cannot reach the machine it runs on or the network behind it
 - **Redirect Handling**: Follows up to 10 redirects, re-checking the domain allowlist on every hop
 - **Request Forwarding**: Preserves end-to-end headers and request methods; hop-by-hop headers are dropped
 
@@ -26,16 +27,16 @@ You can run Corsair either directly as a Go binary or using Docker.
 - Docker
 
 #### For Direct Installation
-- Go 1.16 or higher
+- Go 1.26 or higher
 - Git
 
 ### Installation
 
 #### Using Docker
 
-1. Build the image:
+1. Build the image (it runs as a non-root user on a distroless base):
 ```sh
-docker build -t corsair .
+docker build --build-arg VERSION=$(git describe --tags) -t corsair .
 ```
 
 2. Run the container:
@@ -47,7 +48,7 @@ docker run -d -p 8080:8080 --name corsair corsair
 
 1. Clone the repository:
 ```sh
-git clone https://github.com/yourusername/corsair.git
+git clone https://github.com/ctoth/corsair.git
 cd corsair
 ```
 
@@ -74,11 +75,12 @@ http://localhost:8080/?url=https://api.example.com/data
 ### API Documentation
 
 #### Main Proxy Endpoint (/)
-- Method: GET, HEAD, POST, OPTIONS
+- Method: any; `OPTIONS` preflights are answered by the proxy
 - Query Parameters:
   - `url`: (Required) The target URL to proxy: an absolute `http` or `https` URL with a host and no embedded credentials
 - Example: `curl "http://localhost:8080/?url=https://api.example.com/data"`
-- CORS: `Access-Control-Allow-Origin: *`. Allowed request headers: `Content-Type, Range, If-Range, If-None-Match, If-Modified-Since`. Exposed response headers: `Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, Content-Type`. Preflight `OPTIONS` requests are answered without contacting the target.
+- CORS: `Access-Control-Allow-Origin: *`. Preflight `OPTIONS` requests are answered without contacting the target and allow the method and headers the browser asks for (`Access-Control-Request-Method`/`-Headers`), so headers such as `Authorization` can be sent. Exposed response headers: `Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, Content-Type`. Requests carrying `Authorization` or `Cookie` are never cached.
+- Errors: `400` for a missing or invalid `url`, `403` for a host outside `--domains`, a redirect to one, or a target that resolves to a non-public address, `502` when the target fails.
 
 #### Health Check (/health)
 - Method: GET
@@ -92,7 +94,7 @@ http://localhost:8080/?url=https://api.example.com/data
 
 ### Configuration
 
-Corsair can be configured through environment variables or command-line flags. Flags take precedence over environment variables.
+Corsair can be configured through environment variables or command-line flags. Flags take precedence over environment variables. A malformed value (for example `CORSAIR_PORT=abc`) stops Corsair at startup with an error naming it.
 
 #### Environment Variables
 
@@ -100,7 +102,7 @@ Corsair can be configured through environment variables or command-line flags. F
 |----------|-------------|---------|---------|
 | `CORSAIR_PORT` | Server port | 8080 | `8081` |
 | `CORSAIR_INTERFACE` | Network interface | localhost | `0.0.0.0` |
-| `CORSAIR_DOMAINS` | Allowed domains (comma-separated) | * | `api1.com,api2.com` |
+| `CORSAIR_DOMAINS` | Allowed target hosts (comma-separated, exact match) | * | `api1.com,api2.com` |
 | `CORSAIR_TIMEOUT` | Seconds to wait for upstream response headers (0 = no limit). Streamed bodies have no total deadline | 0 | `30` |
 | `CORSAIR_CACHE_SIZE` | Maximum cache entries | 100 | `1000` |
 
@@ -137,17 +139,16 @@ Corsair exposes Prometheus metrics at `/metrics` including:
    - Check `CORSAIR_DOMAINS` configuration
    - Verify target URL format
 
-3. **Timeout Errors**
+3. **Target address not allowed**
+   - The target host resolves to a loopback, private or link-local address. Corsair never proxies to those
+
+4. **Timeout Errors**
    - Increase `CORSAIR_TIMEOUT` value
    - Check target API responsiveness
 
-#### Debug Logging
+#### Logs
 
-Run with environment variable `DEBUG=1` for verbose logging:
-
-```sh
-DEBUG=1 ./corsair
-```
+Corsair logs each streamed response and every upstream failure to stderr. Query strings are replaced with `REDACTED` so signed URLs do not leak into logs.
 
 ## Contributing
 
@@ -166,5 +167,5 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## Acknowledgments
 
 - Built with [Go](https://golang.org/)
-- Uses [hashicorp/golang-lru](https://github.com/hashicorp/golang-lru) for caching
+- Uses [hashicorp/golang-lru/v2](https://github.com/hashicorp/golang-lru) for caching
 - Metrics powered by [Prometheus](https://prometheus.io/)
