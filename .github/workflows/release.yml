@@ -5,23 +5,34 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
     name: Create release
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the GitHub release
     steps:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --generate-notes
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: gh release create "$TAG" --repo "$REPO" --title "$TAG" --generate-notes
 
   release-binaries:
     name: Publish binaries
     runs-on: ubuntu-latest
     needs: release
+    timeout-minutes: 15
+    permissions:
+      contents: write # upload binaries to the release
     strategy:
       fail-fast: false
       matrix:
@@ -30,13 +41,16 @@ jobs:
         exclude:
           - goos: darwin
             goarch: arm
+          # Go dropped windows/arm (unsupported GOOS/GOARCH pair)
           - goos: windows
             goarch: arm
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Record build date
         run: echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-      - uses: wangyoucao577/go-release-action@v1.55
+      - uses: wangyoucao577/go-release-action@279495102627de7960cbc33434ab01a12bae144b # v1.55
         with:
           github_token: ${{ github.token }}
           goos: ${{ matrix.goos }}
