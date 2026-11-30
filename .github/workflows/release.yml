@@ -1,30 +1,23 @@
 name: Release
 
-permissions:
-    contents: write
-
-    
 on:
   push:
     tags:
-        - 'v*'
+      - "v*"
+
+permissions:
+  contents: write
 
 jobs:
   release:
     name: Create release
     runs-on: ubuntu-latest
     steps:
-    - name: Repository checkout
-      uses: actions/checkout@v3
-    - name: Create Release
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ github.ref }}
-        release_name: ${{ github.ref }}
-        draft: false
-        prerelease: false
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --generate-notes
+
   release-binaries:
     name: Publish binaries
     runs-on: ubuntu-latest
@@ -32,32 +25,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        goos:
-          - darwin
-          - linux
-          - windows
-        goarch:
-          - amd64
-          - arm
-          - arm64
+        goos: [darwin, linux, windows]
+        goarch: [amd64, arm, arm64]
         exclude:
           - goos: darwin
             goarch: arm
-          # Go dropped windows/arm (unsupported GOOS/GOARCH pair)
           - goos: windows
             goarch: arm
     steps:
-    - name: Repository checkout
-      uses: actions/checkout@v3
-    - name: Publish binaries
-      uses: wangyoucao577/go-release-action@v1.40
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        pre_command: go install github.com/ahmetb/govvv@v0.2.0
-        build_command: govvv build
-        goos: ${{ matrix.goos }}
-        goarch: ${{ matrix.goarch }}
-        binary_name: corsair
-        extra_files: LICENSE README.md
-        md5sum: false
-        sha256sum: true
+      - uses: actions/checkout@v7
+      - name: Record build date
+        run: echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+      - uses: wangyoucao577/go-release-action@v1.55
+        with:
+          github_token: ${{ github.token }}
+          goos: ${{ matrix.goos }}
+          goarch: ${{ matrix.goarch }}
+          goversion: go.mod
+          binary_name: corsair
+          build_flags: -trimpath
+          ldflags: -s -w -X main.Version=${{ github.ref_name }} -X main.GitCommit=${{ github.sha }} -X main.BuildDate=${{ env.BUILD_DATE }}
+          extra_files: LICENSE README.md
+          md5sum: false
+          sha256sum: true
